@@ -18,5 +18,11 @@ dependencies = [
 [project.scripts]
 glynne-ax-fit = "glynne_ax_fit.cli:main"
 
+[project.urls]
+Homepage = "https://axglynne.com"
+Documentation = "https://axglynne.com/AXfit_hardware_evaluator"
+Repository = "https://github.com/AXGLYNNE/AX-fit-aimodels"
+"Model Library" = "https://axglynne.com/Librarymodel"
+
 [tool.setuptools.packages.find]
 include = ["glynne_ax_fit*"]
