@@ -54,15 +54,20 @@ python -m pip install --user pipx
 python -m pipx ensurepath
 ```
 
-### 2. Install `glynne-ax-fit`
+### 2. Install `glynne-ax-fit` from PyPI
 
 ```bash
-pipx install git+https://github.com/AXGLYNNE/AX-fit-aimodels.git
+pipx install glynne-ax-fit
 ```
 
 Or using standard `pip`:
 ```bash
-pip install git+https://github.com/AXGLYNNE/AX-fit-aimodels.git
+pip install glynne-ax-fit
+```
+
+Or install directly from GitHub source:
+```bash
+pipx install git+https://github.com/AXGLYNNE/AX-fit-aimodels.git
 ```
 
 ### 3. Verify Installation
