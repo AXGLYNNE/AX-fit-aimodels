@@ -12,7 +12,8 @@
 
 <p align="center">
   <strong>Deterministic Local Hardware Analyzer &amp; Open-Weights GGUF Recommender</strong><br />
-  Engineered by <a href="https://axglynne.com">AXGLYNNE (GLYNNE S.A.S.)</a> · Sovereign AI Infrastructure
+  Engineered by <a href="https://axglynne.com">AXGLYNNE (GLYNNE S.A.S.)</a> · Sovereign AI Infrastructure<br />
+  Official Documentation &amp; Interactive Guide: <a href="https://axglynne.com/AXfit_hardware_evaluator"><strong>https://axglynne.com/AXfit_hardware_evaluator</strong></a>
 </p>
 
 <p align="center">
