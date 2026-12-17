@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "glynne-ax-fit"
+version = "0.1.0"
+description = "Hardware analyzer and local LLM recommender for GLYNNE Open-Weights Library"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = [
+    "rich>=13.7.0",
+    "psutil>=5.9.0",
+    "requests>=2.31.0",
+]
+
+[project.scripts]
+glynne-ax-fit = "glynne_ax_fit.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["glynne_ax_fit*"]
