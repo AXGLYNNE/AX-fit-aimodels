@@ -40,11 +40,16 @@ class ModelEvaluation:
         return asdict(self)
 
 
-def _estimate_kv_cache_gb(params_b: float, context_tokens: int) -> float:
+def _estimate_kv_cache_gb(
+    params_b: float,
+    context_tokens: int,
+    kv_quant: str = "f16",
+    is_moe: bool = False,
+) -> float:
     """
-    Aproximación del KV cache en FP16/Q8 según tamaño del modelo y ventana de contexto.
+    Aproximación del KV cache según tamaño del modelo, arquitectura (GQA/MoE),
+    ventana de contexto y cuantización del KV cache (f16, q8_0, q4_0).
     """
-    # Escala ~0.04–0.12 GB por cada 1K tokens dependiendo de la profundidad del modelo
     if params_b >= 60:
         gb_per_1k = 0.12
     elif params_b >= 28:
@@ -53,7 +58,40 @@ def _estimate_kv_cache_gb(params_b: float, context_tokens: int) -> float:
         gb_per_1k = 0.05
     else:
         gb_per_1k = 0.025
-    return round((context_tokens / 1000.0) * gb_per_1k, 2)
+
+    # Modelos MoE / GQA modernos suelen reducir el KV cache efectivo
+    if is_moe:
+        gb_per_1k *= 0.7
+
+    quant_scale = {"f16": 1.0, "q8_0": 0.55, "q4_0": 0.30}.get(kv_quant.lower(), 1.0)
+    return round((context_tokens / 1000.0) * gb_per_1k * quant_scale, 2)
+
+
+def _estimate_total_layers(params_b: float) -> int:
+    if params_b >= 65:
+        return 80
+    if params_b >= 28:
+        return 64
+    if params_b >= 12:
+        return 40
+    if params_b >= 6:
+        return 32
+    return 24
+
+
+def _compute_hybrid_ngl(
+    vram_pool: float,
+    file_gb: float,
+    kv_gb: float,
+    overhead_gb: float,
+    params_b: float,
+) -> int:
+    total_layers = _estimate_total_layers(params_b)
+    if vram_pool <= overhead_gb + kv_gb or file_gb <= 0:
+        return 0
+    usable_for_weights = max(0.0, vram_pool - overhead_gb - kv_gb)
+    ratio = min(1.0, usable_for_weights / file_gb)
+    return max(1, int(total_layers * ratio))
 
 
 def _build_filename(model: Dict[str, Any], quant: str) -> str:
@@ -61,13 +99,26 @@ def _build_filename(model: Dict[str, Any], quant: str) -> str:
     return tpl.format(quant=quant, quant_lower=quant.lower())
 
 
-def _build_run_command(filename: str, hw: HardwareProfile, context_tokens: int, run_mode: str) -> str:
-    ngl = 99 if run_mode == "VRAM" else (24 if "Híbrido" in run_mode else 0)
-    if any("llama.cpp" in r for r in hw.runtimes_installed):
-        return f"llama-cli -m {filename} -ngl {ngl} -c {context_tokens} -cnv"
-    if "ollama" in hw.runtimes_installed:
-        return f"ollama run hf.co/..."  # se personaliza en el caller si aplica
-    return f"llama-cli -m {filename} -ngl {ngl} -c {context_tokens} -cnv"
+def _build_run_command(
+    filename: str,
+    hw: HardwareProfile,
+    context_tokens: int,
+    run_mode: str,
+    ngl: int = 99,
+    kv_quant: str = "f16",
+    model_id: str = "",
+) -> str:
+    kv_flags = ""
+    if kv_quant.lower() in ("q8_0", "q4_0"):
+        kv_flags = f" -ctk {kv_quant.lower()} -ctv {kv_quant.lower()}"
+
+    if any("llama-cli" in r for r in hw.runtimes_installed):
+        return f"llama-cli -m {filename} -ngl {ngl} -c {context_tokens}{kv_flags} -cnv"
+    if any("llama-server" in r for r in hw.runtimes_installed):
+        return f"llama-server -m {filename} -ngl {ngl} -c {context_tokens}{kv_flags}"
+    if "ollama" in hw.runtimes_installed and model_id:
+        return f"ollama run hf.co/{model_id}"
+    return f"llama-cli -m {filename} -ngl {ngl} -c {context_tokens}{kv_flags} -cnv"
 
 
 def evaluate_catalog(
@@ -76,6 +127,7 @@ def evaluate_catalog(
     backend_url: str = "https://ax-zyxe.onrender.com",
     use_case_filter: Optional[str] = None,
     target_context: int = 8192,
+    kv_quant: str = "f16",
 ) -> List[ModelEvaluation]:
     """
     Evalúa todo el catálogo de modelos contra el hardware detectado.
@@ -84,7 +136,12 @@ def evaluate_catalog(
     evaluations: List[ModelEvaluation] = []
 
     has_gpu = hw.total_vram_gb > 0.5
-    vram_pool = hw.total_vram_gb if hw.primary_backend == "metal" else hw.free_vram_gb or hw.total_vram_gb
+    if hw.primary_backend == "metal":
+        vram_pool = hw.total_vram_gb
+    elif hw.gpus:
+        vram_pool = hw.free_vram_gb
+    else:
+        vram_pool = 0.0
     ram_pool = hw.ram_available_gb if hw.ram_available_gb > 1.0 else hw.ram_total_gb
     combined_pool = vram_pool + (0.0 if hw.primary_backend == "metal" else ram_pool * 0.85)
 
@@ -96,6 +153,7 @@ def evaluate_catalog(
         known_quants: Dict[str, float] = m.get("known_quants", {})
         params_b = float(m.get("params_b", 7.0))
         active_b = float(m.get("active_params_b", params_b))
+        is_moe = bool(m.get("is_moe", False))
         max_ctx = int(m.get("max_context", 8192))
 
         chosen = None
@@ -107,12 +165,12 @@ def evaluate_catalog(
             size_gb = known_quants[q_name]
 
             for ctx in (min(target_context, max_ctx), min(4096, max_ctx), 2048):
-                kv_gb = _estimate_kv_cache_gb(params_b, ctx)
+                kv_gb = _estimate_kv_cache_gb(params_b, ctx, kv_quant=kv_quant, is_moe=is_moe)
                 overhead_gb = 0.8 if params_b >= 14 else 0.5
                 req_mem = round(size_gb + kv_gb + overhead_gb, 2)
 
                 if has_gpu and req_mem <= vram_pool:
-                    chosen = (q_name, size_gb, req_mem, ctx, "VRAM")
+                    chosen = (q_name, size_gb, req_mem, ctx, "VRAM", kv_gb, overhead_gb)
                     break
             if chosen:
                 break
@@ -125,14 +183,16 @@ def evaluate_catalog(
                     continue
                 size_gb = known_quants[q_name]
                 ctx = min(4096, max_ctx)
-                req_mem = round(size_gb + _estimate_kv_cache_gb(params_b, ctx) + 0.7, 2)
+                kv_gb = _estimate_kv_cache_gb(params_b, ctx, kv_quant=kv_quant, is_moe=is_moe)
+                overhead_gb = 0.7
+                req_mem = round(size_gb + kv_gb + overhead_gb, 2)
 
                 if has_gpu and not (hw.primary_backend == "metal") and req_mem <= combined_pool:
-                    chosen = (q_name, size_gb, req_mem, ctx, "Híbrido (VRAM+RAM)")
+                    chosen = (q_name, size_gb, req_mem, ctx, "Híbrido (VRAM+RAM)", kv_gb, overhead_gb)
                     break
                 elif req_mem <= ram_pool * 0.88:
                     mode = "CPU (RAM)" if not has_gpu else "Híbrido (VRAM+RAM)"
-                    chosen = (q_name, size_gb, req_mem, ctx, mode)
+                    chosen = (q_name, size_gb, req_mem, ctx, mode, kv_gb, overhead_gb)
                     break
 
         # Si ni la cuantización más pequeña cabe, reportar como OOM con la más liviana
@@ -140,10 +200,12 @@ def evaluate_catalog(
             smallest_q = min(known_quants.items(), key=lambda x: x[1])
             q_name, size_gb = smallest_q
             ctx = min(4096, max_ctx)
-            req_mem = round(size_gb + _estimate_kv_cache_gb(params_b, ctx) + 0.7, 2)
-            chosen = (q_name, size_gb, req_mem, ctx, "OOM")
+            kv_gb = _estimate_kv_cache_gb(params_b, ctx, kv_quant=kv_quant, is_moe=is_moe)
+            overhead_gb = 0.7
+            req_mem = round(size_gb + kv_gb + overhead_gb, 2)
+            chosen = (q_name, size_gb, req_mem, ctx, "OOM", kv_gb, overhead_gb)
 
-        best_q, file_gb, req_mem, ctx_used, run_mode = chosen
+        best_q, file_gb, req_mem, ctx_used, run_mode, kv_gb_used, overhead_used = chosen
         filename = _build_filename(m, best_q)
 
         # Velocidad estimada (tok/s) basada en ancho de banda (llmfit physics model)
@@ -197,8 +259,21 @@ def evaluate_catalog(
             f"?model_id={quote(m['id'], safe='/')}&filename={quote(filename)}"
         )
 
-        ngl = 99 if run_mode == "VRAM" else (20 if "Híbrido" in run_mode else 0)
-        run_cmd = f"llama-cli -m {filename} -ngl {ngl} -c {ctx_used} -cnv"
+        if run_mode == "VRAM":
+            ngl = 99
+        elif "Híbrido" in run_mode:
+            ngl = _compute_hybrid_ngl(vram_pool, file_gb, kv_gb_used, overhead_used, params_b)
+        else:
+            ngl = 0
+        run_cmd = _build_run_command(
+            filename=filename,
+            hw=hw,
+            context_tokens=ctx_used,
+            run_mode=run_mode,
+            ngl=ngl,
+            kv_quant=kv_quant,
+            model_id=m["id"],
+        )
 
         if run_mode == "VRAM" and vram_pool > 0:
             mem_pct = round((req_mem / vram_pool) * 100.0, 1)
@@ -299,3 +374,60 @@ def build_ai_diagnostic_narrative(hw: HardwareProfile, evals: List[ModelEvaluati
             "usando **QLoRA GLYNNE**, entregándote pesos listos para correr 100% en tu equipo local: `https://axglynne.com/Create_you_GLYNNE_model`"
         ),
     }
+
+
+def apply_hardware_simulation(
+    hw: HardwareProfile,
+    sim_vram_gb: Optional[float] = None,
+    sim_ram_gb: Optional[float] = None,
+) -> HardwareProfile:
+    """Permite simular un entorno con VRAM o RAM distinta (modo What-If)."""
+    from dataclasses import replace
+    from .hardware import GpuInfo
+
+    updated = hw
+    if sim_ram_gb is not None and sim_ram_gb > 0:
+        updated = replace(
+            updated,
+            ram_total_gb=round(sim_ram_gb, 2),
+            ram_available_gb=round(sim_ram_gb * 0.85, 2),
+        )
+    if sim_vram_gb is not None:
+        if sim_vram_gb <= 0:
+            updated = replace(
+                updated,
+                gpus=[],
+                total_vram_gb=0.0,
+                free_vram_gb=0.0,
+                primary_backend="cpu",
+                vram_bandwidth_gbs=updated.ram_bandwidth_gbs,
+            )
+        else:
+            sim_gpu = GpuInfo(
+                name=f"Simulated GPU ({sim_vram_gb:.1f} GB)",
+                vendor="Simulated",
+                vram_total_gb=round(sim_vram_gb, 2),
+                vram_free_gb=round(sim_vram_gb, 2),
+                backend="cuda",
+            )
+            updated = replace(
+                updated,
+                gpus=[sim_gpu],
+                total_vram_gb=round(sim_vram_gb, 2),
+                free_vram_gb=round(sim_vram_gb, 2),
+                primary_backend="cuda",
+                vram_bandwidth_gbs=504.0 if sim_vram_gb >= 12 else 288.0,
+            )
+    return updated
+
+
+def generate_modelfile(eval_item: ModelEvaluation) -> str:
+    """Genera un Modelfile de Ollama listo para usar con el modelo evaluado."""
+    ngl = 99 if eval_item.run_mode == "VRAM" else (20 if "Híbrido" in eval_item.run_mode else 0)
+    lines = [
+        f"FROM ./{eval_item.filename}",
+        f"PARAMETER num_ctx {eval_item.context_tokens}",
+        f"PARAMETER num_gpu {ngl}",
+        "PARAMETER temperature 0.7",
+    ]
+    return "\n".join(lines) + "\n"
